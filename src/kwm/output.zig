@@ -22,6 +22,8 @@ pub const State = struct {
     layouts: [32]Layout,
 
     tag: u32 = 1,
+    server_tag: u32 = 0,
+    workspaces_need_full_sync: bool = false,
     main_tag: u32 = 1,
     prev_tag: u32 = 1,
     prev_main_tag: u32 = 1,
@@ -37,10 +39,15 @@ link: wl.list.Link = undefined,
 wl_output: ?*wl.Output = null,
 rwm_output: *river.OutputV1,
 rwm_layer_shell_output: ?*river.LayerShellOutputV1,
+rwm_workspace_manager: ?*river.WorkspaceManagerV1,
+rwm_workspace_group: ?*river.WorkspaceGroupV1 = null,
+rwm_workspaces: [32]?*river.WorkspaceV1 = mem.zeroes([32]?*river.WorkspaceV1),
 
 layouts: [32]Layout,
 
 tag: u32 = 1,
+server_tag: u32 = 0,
+workspaces_need_full_sync: bool = false,
 main_tag: u32 = 1,
 prev_tag: u32 = 1,
 prev_main_tag: u32 = 1,
@@ -60,6 +67,7 @@ bar: if (build_options.bar_enabled) @import("bar.zig") else void = undefined,
 pub fn create(
     rwm_output: *river.OutputV1,
     rwm_layer_shell_output: ?*river.LayerShellOutputV1,
+    rwm_workspace_manager: ?*river.WorkspaceManagerV1,
 ) !*Self {
     const output = try ctx.gpa.create(Self);
     errdefer ctx.gpa.destroy(output);
@@ -72,6 +80,7 @@ pub fn create(
         .layouts = @splat(ctx.cfg.layout),
         .layout_tag = @splat(ctx.cfg.default_layout),
         .prev_layout_tag = @splat(ctx.cfg.default_layout),
+        .rwm_workspace_manager = rwm_workspace_manager,
     };
     output.link.init();
 
@@ -118,6 +127,12 @@ pub fn destroy(self: *Self) void {
         rwm_layer_shell_output.destroy();
     }
 
+    for (&self.rwm_workspaces) |ptr| {
+        if (ptr) |workspace| workspace.destroy();
+    }
+    if (self.rwm_workspace_group) |workspace_group| {
+        workspace_group.destroy();
+    }
     if (comptime build_options.background_enabled) self.background.deinit();
 
     if (comptime build_options.bar_enabled) self.bar.deinit();
@@ -347,7 +362,78 @@ pub fn manage(self: *Self) void {
         },
     }
 
+    if (self.rwm_workspace_group == null and self.rwm_workspace_manager != null) {
+        const group = self.rwm_workspace_manager.?.createWorkspaceGroup(river.WorkspaceGroupV1.Capabilities{}) catch |err| {
+            log.err("<{*}> create workspace group failed: {}", .{ self, err });
+            return;
+        };
+        group.outputAdd(self.rwm_output);
+        self.rwm_workspace_group = group;
+
+        self.workspaces_need_full_sync = true;
+    }
+    if (self.workspaces_need_full_sync) {
+        self.full_sync_workspaces();
+        // This will make the loop below resynchronize the states of each workspace.
+        self.server_tag = ~self.tag;
+    }
+
+    for (&self.rwm_workspaces, 0..) |ptr, index| {
+        const workspace = ptr orelse break;
+
+        var newState = river.WorkspaceV1.State{};
+        const mask = @shlExact(@as(u32, 1), @intCast(index));
+
+        if ((self.tag & mask) == (self.server_tag & mask)) continue;
+        if ((self.tag & mask) != 0) newState.active = true;
+
+        workspace.setState(newState);
+    }
+    self.server_tag = self.tag;
+    self.workspaces_need_full_sync = false;
+
     log.debug("<{*}> managed", .{ self });
+}
+
+
+fn full_sync_workspaces(self: *Self) void {
+    var tag_names: []const []const u8 = &[_][]const u8{};
+    if (ctx.cfg.bar.tags) |tags| {
+        tag_names = tags.tags;
+    }
+
+    for (self.rwm_workspaces, 0..) |workspace_ptr, index| {
+        if (index >= tag_names.len) {
+            if (workspace_ptr) |workspace| {
+                workspace.destroy();
+            }
+            self.rwm_workspaces[index] = null;
+            continue;
+        }
+
+        const zname = ctx.gpa.dupeSentinel(u8, tag_names[index], 0) catch |err| {
+            log.err("<{*}> out of memory: {}", .{ self, err });
+            break;
+        };
+        defer ctx.gpa.free(zname);
+
+        if (workspace_ptr) |workspace| {
+            workspace.setName(zname);
+            continue;
+        }
+        const workspace = self.rwm_workspace_group.?.createWorkspace(null, zname, river.WorkspaceV1.Capabilities{ .activate = true, .deactivate = true }) catch |err| {
+            log.err("<{*}> failed to create workspace: {}", .{ self, err });
+            break;
+        };
+
+        var n: u32 = @intCast(index);
+        var array = wl.Array{ .alloc = @sizeOf(u32), .size = @sizeOf(u32), .data = @ptrCast(&n) };
+        workspace.setCoordinates(&array);
+        workspace.setListener(*Self, rwm_workspace_listener, self);
+
+        self.rwm_workspaces[index] = workspace;
+        log.debug("<{*}> created workspace: {*}", .{ self, self.rwm_workspaces[index] });
+    }
 }
 
 
@@ -495,6 +581,25 @@ fn wl_output_listener(wl_output: *wl.Output, event: wl.Output.Event, output: *Se
             log.debug("<{*}> done", .{ output });
 
             output.apply_rules();
-        }
+        },
+    }
+}
+
+fn rwm_workspace_listener(workspace: *river.WorkspaceV1, event: river.WorkspaceV1.Event, output: *Self) void {
+    defer log.debug("<{*}> got event: {}", .{ workspace, event });
+
+    const target_state = switch (event) {
+        .activate_requested => true,
+        .deactivate_requested => false,
+        else => return,
+    };
+
+    for (&output.rwm_workspaces, 0..) |ptr, index| {
+        if (ptr != workspace) continue;
+        const mask = @shlExact(@as(u32, 1), @intCast(index));
+        const current_state = (output.tag & mask) != 0;
+        if (current_state != target_state) output.toggle_tag(mask);
+
+        return;
     }
 }
