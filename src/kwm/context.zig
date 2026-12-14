@@ -60,6 +60,7 @@ wp_single_pixel_buffer_manager: *wp.SinglePixelBufferManagerV1,
 rwm: *river.WindowManagerV1,
 rwm_xkb_bindings: *river.XkbBindingsV1,
 rwm_layer_shell: *river.LayerShellV1,
+rwm_workspace_manager: ?*river.WorkspaceManagerV1,
 rwm_inputs: if (build_options.kwim_enabled) types.RiverInputs else void = if (build_options.kwim_enabled) .{} else {},
 
 // seperate layer between floating and nonfloating
@@ -117,6 +118,7 @@ pub fn init(
     rwm: *river.WindowManagerV1,
     rwm_xkb_bindings: *river.XkbBindingsV1,
     rwm_layer_shell: *river.LayerShellV1,
+    rwm_workspace_manager: ?*river.WorkspaceManagerV1,
     rwm_inputs: types.RiverInputs,
 ) !void {
     // initialize once
@@ -145,6 +147,7 @@ pub fn init(
         .rwm = rwm,
         .rwm_xkb_bindings = rwm_xkb_bindings,
         .rwm_layer_shell = rwm_layer_shell,
+        .rwm_workspace_manager = rwm_workspace_manager,
         .terminal_windows = .init(gpa),
         .output_states = .init(gpa),
         .mode = mem.print(&mode_buffer, "{s}", .{ config.default_mode }) catch return error.ModeNameTooLong,
@@ -214,6 +217,9 @@ pub fn deinit() void {
     ctx.rwm_layer_shell.destroy();
     ctx.layer_marker.deinit();
     ctx.wl_surface.destroy();
+    if (ctx.rwm_workspace_manager) |workspace_manager| {
+        workspace_manager.destroy();
+    }
     if (comptime build_options.kwim_enabled) {
         ctx.rwm_inputs.destroy();
     }
@@ -372,16 +378,19 @@ pub fn reload_config(self: *Self) void {
         }
     }
 
-    if (comptime build_options.bar_enabled) {
-        if (mask.bar) {
-            var it = self.outputs.safeIterator(.forward);
-            while (it.next()) |output| {
-                if (mask.bar) {
-                    output.bar.reload_font();
-                }
+    if (mask.bar) {
+        var it = self.outputs.safeIterator(.forward);
+        while (it.next()) |output| {
+            // Synchronize workspaces with bar configuration.
+            output.workspaces_need_full_sync = true;
+
+            if (comptime build_options.bar_enabled) {
+                output.bar.reload_font();
                 output.bar.damage(.all);
             }
+        }
 
+        if (comptime build_options.bar_enabled) {
             // Restart the listener; Bar.show is not called on reload.
             self.start_listening_status();
         }
@@ -1326,7 +1335,7 @@ fn rwm_listener(rwm: *river.WindowManagerV1, event: river.WindowManagerV1.Event,
             log.debug("new output {*}", .{ data.id });
 
             const rwm_layer_shell_output = context.rwm_layer_shell.getOutput(data.id) catch null;
-            const output = Output.create(data.id, rwm_layer_shell_output) catch |err| {
+            const output = Output.create(data.id, rwm_layer_shell_output, context.rwm_workspace_manager) catch |err| {
                 log.err("create output failed: {}", .{ err });
                 return;
             };
