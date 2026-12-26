@@ -339,20 +339,6 @@ pub fn reload_config(self: *Self) void {
     //     self.run_startup_cmds();
     // }
 
-    if (mask.xcursor_theme or mask.bindings) {
-        var it = self.seats.safeIterator(.forward);
-        while (it.next()) |seat| {
-            if (mask.xcursor_theme) {
-                seat.refresh_xursor_theme();
-            }
-            if (mask.bindings) {
-                seat.clear_bindings();
-                seat.create_bindings();
-                seat.mode = null;
-            }
-        }
-    }
-
     if (mask.window_rules) {
         var it = self.windows.safeIterator(.forward);
         while (it.next()) |window| {
@@ -393,6 +379,19 @@ pub fn reload_config(self: *Self) void {
         if (comptime build_options.bar_enabled) {
             // Restart the listener; Bar.show is not called on reload.
             self.start_listening_status();
+        }
+    }
+
+    {
+        var it = self.seats.safeIterator(.forward);
+        while (it.next()) |seat| {
+            seat.clear_bindings();
+            seat.create_bindings();
+            seat.mode = null;
+
+            if (mask.xcursor_theme) {
+                seat.refresh_xursor_theme();
+            }
         }
     }
 }
