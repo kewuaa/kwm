@@ -251,11 +251,11 @@ pub fn build(b: *std.Build) void {
         .use_lld = use_llvm,
     });
     exe.pie = pie;
-    exe.root_module.linkSystemLibrary("wayland-client", .{});
-    exe.root_module.linkSystemLibrary("xkbcommon", .{});
+    kwm_mod.linkSystemLibrary("wayland-client", .{});
+    kwm_mod.linkSystemLibrary("xkbcommon", .{});
     if (bar_enabled) {
-        exe.root_module.linkSystemLibrary("pixman-1", .{});
-        exe.root_module.linkSystemLibrary("fcft", .{});
+        kwm_mod.linkSystemLibrary("pixman-1", .{});
+        kwm_mod.linkSystemLibrary("fcft", .{});
     }
 
     const kwm_options = b.addOptions();

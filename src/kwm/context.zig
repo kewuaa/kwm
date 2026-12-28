@@ -816,6 +816,11 @@ pub fn prepare_remove_output(self: *Self, output: *Output) void {
 pub fn prepare_remove_seat(self: *Self, seat: *Seat) void {
     log.debug("prepare to remove seat {*}", .{ seat });
 
+    var it = self.windows.iterator(.forward);
+    while (it.next()) |window| {
+        window.remove_operation_seat(seat);
+    }
+
     if (seat == self.current_seat) {
         self.promote_new_seat();
     }
@@ -1151,6 +1156,15 @@ fn prepare_manage(self: *Self) void {
         var it = self.windows.safeIterator(.forward);
         while (it.next()) |window| {
             window.handle_events();
+        }
+    }
+
+    // End after processing starts. River applies only the final op request
+    // for a seat in a manage sequence, and ignores starts while an op is active.
+    {
+        var it = self.seats.iterator(.forward);
+        while (it.next()) |seat| {
+            seat.finish_pointer_operation();
         }
     }
 

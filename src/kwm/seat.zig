@@ -66,6 +66,9 @@ window_below_pointer: struct {
     new: bool = false,
 } = .{},
 has_pointer_interaction: bool = false,
+// River sends cumulative deltas for this seat until op_end is applied.
+operation_window: ?*Window = null,
+operation_end_pending: bool = false,
 unhandled_actions: std.ArrayList(binding.Action) = undefined,
 xkb_bindings: std.StringHashMap(std.ArrayList(*binding.XkbBinding)) = undefined,
 pointer_bindings: std.StringHashMap(std.ArrayList(*binding.PointerBinding)) = undefined,
@@ -147,11 +150,25 @@ pub fn toggle_bindings(self: *Self, mode: []const u8, flag: bool) void {
 }
 
 
-pub fn op_start(self: *Self, @"type": union(enum) { move, resize: Window.ResizeDirection }) void {
+fn can_start_pointer_operation(self: *const Self, window: *const Window) bool {
+    return self.operation_window == null and !self.operation_end_pending and
+        window.operation_seat == null and window.output != null;
+}
+
+
+pub fn op_start(self: *Self, window: *Window, kind: Window.PointerOperation) bool {
+    if (!self.can_start_pointer_operation(window)) return false;
+    switch (kind) {
+        .move => {},
+        .resize => |direction| if (direction.horizontal == null and direction.vertical == null) return false,
+    }
+
+    self.operation_window = window;
+    window.operation_seat = self;
     log.debug("<{*}> op begin", .{ self });
 
     if (self.cursor_shape_device) |cursor_shape_device| {
-        cursor_shape_device.setShape(0, switch (@"type") {
+        cursor_shape_device.setShape(0, switch (kind) {
             .move => .move,
             .resize => |direction|
                 if (direction.horizontal == null)
@@ -179,10 +196,29 @@ pub fn op_start(self: *Self, @"type": union(enum) { move, resize: Window.ResizeD
     }
 
     self.rwm_seat.opStartPointer();
+    return true;
 }
 
 
-pub fn op_end(self: *Self) void {
+pub fn cancel_window_operation(self: *Self, window: *Window) void {
+    if (self.operation_window != window) return;
+    // Window closure is followed by manage_start, where op_end is legal.
+    self.operation_window = null;
+    self.operation_end_pending = true;
+}
+
+
+pub fn finish_pointer_operation(self: *Self) void {
+    if (!self.operation_end_pending) return;
+
+    if (self.operation_window) |window| {
+        if (window.operator == .resize) window.rwm_window.informResizeEnd();
+        window.operator = .none;
+        window.operation_seat = null;
+    }
+    self.operation_window = null;
+    self.operation_end_pending = false;
+
     log.debug("<{*}> op end", .{ self });
 
     if (self.cursor_shape_device) |cursor_shape_device| {
@@ -538,24 +574,21 @@ fn handle_actions(self: *Self) void {
             },
             .pointer_move => {
                 if (self.window_below_pointer.window) |window| {
+                    if (!self.can_start_pointer_operation(window)) continue;
                     self.window_interaction(window);
                     window.ensure_floating();
-                    window.prepare_move(.{ .start = .{ .seat = self } });
+                    window.prepare_pointer_operation(self, .move);
                 }
             },
             .pointer_resize => {
                 if (self.window_below_pointer.window) |window| {
+                    if (!self.can_start_pointer_operation(window)) continue;
                     self.window_interaction(window);
                     window.ensure_floating();
-                    window.prepare_resize(.{
-                        .start = .{
-                            .seat = self,
-                            .direction = .{
-                                .horizontal = .forward,
-                                .vertical = .forward
-                            }
-                        }
-                    });
+                    window.prepare_pointer_operation(self, .{ .resize = .{
+                        .horizontal = .forward,
+                        .vertical = .forward,
+                    } });
                 }
             },
             .snap => |data| {
@@ -904,74 +937,58 @@ fn rwm_seat_listener(rwm_seat: *river.SeatV1, event: river.SeatV1.Event, seat: *
         .op_delta => |data| {
             log.debug("<{*}> op delta: (dx: {}, dy: {})", .{ seat, data.dx, data.dy });
 
-            const window = ctx.focused_window().?;
+            const window = seat.operation_window orelse {
+                seat.operation_end_pending = true;
+                return;
+            };
+            if (window.output == null) {
+                seat.operation_end_pending = true;
+                return;
+            }
             switch (window.operator) {
-                .none => unreachable,
-                .move => |op_data| {
-                    if (op_data.seat == seat) {
-                        window.move(
-                            op_data.start_x+data.dx,
-                            op_data.start_y+data.dy,
-                        );
-                    }
-                },
+                .none => seat.operation_end_pending = true,
+                .move => |op_data| window.move(
+                    op_data.start_x +| data.dx,
+                    op_data.start_y +| data.dy,
+                ),
                 .resize => |op_data| {
-                    if (op_data.seat == seat) {
-                        const new_x =
-                            if (op_data.direction.horizontal) |direction|
-                                switch (direction) {
-                                    .forward => null,
-                                    .reverse => op_data.start_x + data.dx,
-                                }
-                            else null;
-                        const new_y =
-                            if (op_data.direction.vertical) |direction|
-                                switch (direction) {
-                                    .forward => null,
-                                    .reverse => op_data.start_y + data.dy,
-                                }
-                            else null;
-                        window.move(new_x, new_y);
+                    const new_x =
+                        if (op_data.direction.horizontal) |direction|
+                            switch (direction) {
+                                .forward => null,
+                                .reverse => op_data.start_x +| data.dx,
+                            }
+                        else null;
+                    const new_y =
+                        if (op_data.direction.vertical) |direction|
+                            switch (direction) {
+                                .forward => null,
+                                .reverse => op_data.start_y +| data.dy,
+                            }
+                        else null;
+                    window.move(new_x, new_y);
 
-                        const new_width =
-                            if (op_data.direction.horizontal) |direction|
-                                op_data.start_width + switch (direction) {
-                                    .forward => data.dx,
-                                    .reverse => -data.dx,
-                                }
-                            else null;
-                        const new_height =
-                            if (op_data.direction.vertical) |direction|
-                                op_data.start_height + switch (direction) {
-                                    .forward => data.dy,
-                                    .reverse => -data.dy,
-                                }
-                            else null;
-                        window.resize(new_width, new_height);
-                    }
-                }
+                    const new_width =
+                        if (op_data.direction.horizontal) |direction|
+                            switch (direction) {
+                                .forward => op_data.start_width +| data.dx,
+                                .reverse => op_data.start_width -| data.dx,
+                            }
+                        else null;
+                    const new_height =
+                        if (op_data.direction.vertical) |direction|
+                            switch (direction) {
+                                .forward => op_data.start_height +| data.dy,
+                                .reverse => op_data.start_height -| data.dy,
+                            }
+                        else null;
+                    window.resize(new_width, new_height);
+                },
             }
         },
         .op_release => {
             log.debug("<{*}> op release", .{ seat });
-
-            if (ctx.focused_window()) |window| {
-                switch (window.operator) {
-                    .none => {},
-                    .move => |data| {
-                        if (data.seat == seat) {
-                            window.prepare_move(.stop);
-                        }
-                    },
-                    .resize => |data| {
-                        if (data.seat == seat) {
-                            window.prepare_resize(.stop);
-                        }
-                    }
-                }
-            } else {
-                log.debug("no window focused", .{});
-            }
+            seat.operation_end_pending = true;
         },
         .pointer_enter => |data| {
             log.debug("<{*}> pointer enter: {*}", .{ seat, data.window });
@@ -1159,4 +1176,113 @@ fn keysym_from_name(name: []const u8) ?u32 {
     }
 
     return @intFromEnum(keysym);
+}
+
+
+test "pointer motion and release follow the operation seat and window across focus changes" {
+    var output: Output = undefined;
+    output.width = 1000;
+    output.tag = 1;
+    output.height = 1000;
+    if (comptime build_options.bar_enabled) output.bar.hidden = true;
+
+    var other_window: Window = .{
+        .rwm_window = undefined,
+        .rwm_window_node = undefined,
+        .output = &output,
+    };
+    var window: Window = .{
+        .rwm_window = undefined,
+        .rwm_window_node = undefined,
+        .output = &output,
+        .x = 100,
+        .y = 120,
+        .width = 200,
+        .height = 160,
+        .operator = .{ .resize = .{
+            .start_x = 100,
+            .start_y = 120,
+            .start_width = 200,
+            .start_height = 160,
+            .direction = .{ .horizontal = .reverse, .vertical = .forward },
+        } },
+    };
+    var seat: Self = .{
+        .rwm_seat = @ptrFromInt(0x1000),
+        .rwm_layer_shell_seat = undefined,
+        .rwm_xkb_binding_seat = undefined,
+        .operation_window = &window,
+    };
+    var other_seat: Self = .{
+        .rwm_seat = @ptrFromInt(0x2000),
+        .rwm_layer_shell_seat = undefined,
+        .rwm_xkb_binding_seat = undefined,
+    };
+    window.operation_seat = &seat;
+    ctx.cfg.border.width = 1;
+    ctx.current_output = &output;
+    ctx.focus_stack.init();
+    ctx.focus_stack.prepend(&other_window);
+    defer {
+        ctx.current_output = null;
+        ctx.focus_stack.init();
+    }
+    try std.testing.expect(ctx.focused_window() == &other_window);
+    try std.testing.expect(!seat.can_start_pointer_operation(&other_window));
+    try std.testing.expect(!other_seat.can_start_pointer_operation(&window));
+
+    const delta: river.SeatV1.Event = .{ .op_delta = .{ .dx = 15, .dy = 20 } };
+    rwm_seat_listener(other_seat.rwm_seat, delta, &other_seat);
+    try std.testing.expect(other_seat.operation_end_pending);
+    try std.testing.expectEqual(@as(i32, 100), window.x);
+
+    rwm_seat_listener(seat.rwm_seat, delta, &seat);
+    rwm_seat_listener(seat.rwm_seat, delta, &seat);
+    try std.testing.expectEqual(@as(i32, 115), window.x);
+    try std.testing.expectEqual(@as(i32, 185), window.width);
+    try std.testing.expectEqual(@as(i32, 180), window.height);
+    try std.testing.expectEqual(@as(i32, 0), other_window.x);
+
+    ctx.current_output = null;
+    rwm_seat_listener(seat.rwm_seat, .op_release, &seat);
+    try std.testing.expect(seat.operation_end_pending);
+    try std.testing.expect(seat.operation_window == &window);
+
+    seat.cancel_window_operation(&window);
+    rwm_seat_listener(seat.rwm_seat, delta, &seat);
+    try std.testing.expect(seat.operation_window == null);
+    try std.testing.expect(seat.operation_end_pending);
+}
+
+
+test "removing a seat drops its queued starts and ends its window resize" {
+    var removed_seat: Self = undefined;
+    var other_seat: Self = undefined;
+    var window: Window = .{
+        .rwm_window = undefined,
+        .rwm_window_node = undefined,
+        .operation_seat = &removed_seat,
+        .operator = .{ .resize = .{
+            .start_x = 0,
+            .start_y = 0,
+            .start_width = 100,
+            .start_height = 100,
+            .direction = .{ .horizontal = .forward, .vertical = null },
+        } },
+        .unhandled_events = .empty,
+    };
+    const allocator = std.testing.allocator;
+    defer window.unhandled_events.deinit(allocator);
+    try window.unhandled_events.appendSlice(allocator, &.{
+        .{ .pointer_operation = .{ .seat = &removed_seat, .kind = .move } },
+        .{ .pointer_operation = .{ .seat = &other_seat, .kind = .move } },
+        .{ .pointer_operation = .{ .seat = &removed_seat, .kind = .move } },
+    });
+
+    window.remove_operation_seat(&removed_seat);
+    try std.testing.expect(window.operation_seat == null);
+    try std.testing.expect(window.operator == .none);
+    try std.testing.expect(window.resize_end_pending);
+    try std.testing.expectEqual(@as(usize, 1), window.unhandled_events.items.len);
+    try std.testing.expect(window.unhandled_events.items[0].pointer_operation.seat == &other_seat);
 }

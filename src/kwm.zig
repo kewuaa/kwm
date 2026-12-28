@@ -124,3 +124,8 @@ fn read(comptime T: type, fd: posix.fd_t) !?T {
     if (nbytes != @sizeOf(T)) return null;
     return data;
 }
+
+
+test {
+    _ = @import("kwm/seat.zig");
+}
