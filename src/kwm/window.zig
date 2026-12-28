@@ -34,30 +34,17 @@ pub const ResizeDirection = struct {
     vertical: ?types.Direction,
 };
 
-const MoveState = union(enum) {
-    const Data = struct {
-        seat: *Seat,
-    };
-
-    start: Data,
-    stop,
+pub const PointerOperation = union(enum) {
+    move,
+    resize: ResizeDirection,
 };
-const ResizeState = union(enum) {
-    const Data = struct {
-        seat: *Seat,
-        direction: ResizeDirection,
-    };
 
-    start: Data,
-    stop,
-};
 const Event = union(enum) {
     init,
     fullscreen: ?*Output,
     unfullscreen,
     maximize: bool,
-    move: MoveState,
-    resize: ResizeState,
+    pointer_operation: struct { seat: *Seat, kind: PointerOperation },
 };
 
 const ctx = Context.get();
@@ -123,12 +110,13 @@ floating_geometry: ?struct {
     width: i32,
     height: i32,
 } = null,
+operation_seat: ?*Seat = null,
+resize_end_pending: bool = false,
 operator: union(enum) {
     none,
     move: struct {
         start_x: i32,
         start_y: i32,
-        seat: *Seat,
     },
     resize: struct {
         start_x: i32,
@@ -136,7 +124,6 @@ operator: union(enum) {
         start_width: i32,
         start_height: i32,
         direction: ResizeDirection,
-        seat: *Seat,
     },
 } = .none,
 
@@ -190,6 +177,8 @@ pub fn destroy(self: *Self) void {
             }
         }
     }
+
+    if (self.operation_seat) |seat| seat.cancel_window_operation(self);
 
     self.set_former_output(null);
 
@@ -396,23 +385,28 @@ pub inline fn prepare_close(self: *Self) void {
 }
 
 
-pub fn prepare_move(self: *Self, state: MoveState) void {
-    switch (state) {
-        .start => |data| log.debug("<{*}> prepare to start moving, seat: {*}", .{ self, data.seat }),
-        .stop => log.debug("<{*}> prepare to stop moving", .{ self }),
-    }
-
-    self.append_event(.{ .move = state });
+pub fn prepare_pointer_operation(self: *Self, seat: *Seat, kind: PointerOperation) void {
+    self.append_event(.{ .pointer_operation = .{ .seat = seat, .kind = kind } });
 }
 
 
-pub fn prepare_resize(self: *Self, state: ResizeState) void {
-    switch (state) {
-        .start => |data| log.debug("<{*}> prepare to start resizing, seat: {*}", .{ self, data.seat }),
-        .stop => log.debug("<{*}> prepare to stop resizing", .{ self }),
+pub fn remove_operation_seat(self: *Self, seat: *Seat) void {
+    var i = self.unhandled_events.items.len;
+    while (i > 0) {
+        i -= 1;
+        switch (self.unhandled_events.items[i]) {
+            .pointer_operation => |op| if (op.seat == seat) {
+                _ = self.unhandled_events.orderedRemove(i);
+            },
+            else => {},
+        }
     }
 
-    self.append_event(.{ .resize = state });
+    if (self.operation_seat == seat) {
+        self.operation_seat = null;
+        self.resize_end_pending = self.operator == .resize;
+        self.operator = .none;
+    }
 }
 
 
@@ -570,6 +564,11 @@ pub fn toggle_swallow(self: *Self) void {
 pub fn handle_events(self: *Self) void {
     defer self.unhandled_events.clearRetainingCapacity();
 
+    if (self.resize_end_pending) {
+        self.resize_end_pending = false;
+        self.rwm_window.informResizeEnd();
+    }
+
     for (self.unhandled_events.items) |event| {
         log.debug("<{*}> handle event: {s}", .{ self, @tagName(event) });
 
@@ -685,60 +684,21 @@ pub fn handle_events(self: *Self) void {
                 }
                 self.maximize = flag;
             },
-            .move => |state| {
-                log.debug("<{*}> managing move, state: {s}", .{ self, @tagName(state) });
-
-                switch (state) {
-                    .start => |data| {
-                        data.seat.op_start(.move);
-                        self.operator = .{
-                            .move = .{
-                                .start_x = self.x,
-                                .start_y = self.y,
-                                .seat = data.seat,
-                            },
-                        };
-                    },
-                    .stop => {
-                        switch (self.operator) {
-                            .move => |op_data| {
-                                op_data.seat.op_end();
-                            },
-                            else => unreachable,
-                        }
-                        self.operator = .none;
-                    }
-                }
-            },
-            .resize => |state| {
-                log.debug("<{*}> managing resize, state: {s}", .{ self, @tagName(state) });
-
-                switch (state) {
-                    .start => |data| {
-                        data.seat.op_start(.{ .resize = data.direction });
+            .pointer_operation => |op| {
+                if (!op.seat.op_start(self, op.kind)) continue;
+                self.operator = switch (op.kind) {
+                    .move => .{ .move = .{ .start_x = self.x, .start_y = self.y } },
+                    .resize => |direction| blk: {
                         self.rwm_window.informResizeStart();
-                        self.operator = .{
-                            .resize = .{
-                                .start_x = self.x,
-                                .start_y = self.y,
-                                .start_width = self.width,
-                                .start_height = self.height,
-                                .direction = data.direction,
-                                .seat = data.seat,
-                            },
-                        };
+                        break :blk .{ .resize = .{
+                            .start_x = self.x,
+                            .start_y = self.y,
+                            .start_width = self.width,
+                            .start_height = self.height,
+                            .direction = direction,
+                        } };
                     },
-                    .stop => {
-                        switch (self.operator) {
-                            .resize => |op_data| {
-                                op_data.seat.op_end();
-                                self.rwm_window.informResizeEnd();
-                            },
-                            else => unreachable,
-                        }
-                        self.operator = .none;
-                    }
-                }
+                };
             },
         }
     }
@@ -1171,7 +1131,7 @@ fn rwm_window_listener(rwm_window: *river.WindowV1, event: river.WindowV1.Event,
                 const seat: *Seat = @ptrCast(
                     @alignCast(river.SeatV1.getUserData(rwm_seat))
                 );
-                window.prepare_move(.{ .start = .{ .seat = seat } });
+                window.prepare_pointer_operation(seat, .move);
             }
 
         },
@@ -1184,15 +1144,10 @@ fn rwm_window_listener(rwm_window: *river.WindowV1, event: river.WindowV1.Event,
                 const seat: *Seat = @ptrCast(
                     @alignCast(river.SeatV1.getUserData(rwm_seat))
                 );
-                window.prepare_resize(.{
-                    .start = .{
-                        .seat = seat,
-                        .direction = .{
-                            .horizontal = if (data.edges.right) .forward else (if (data.edges.left) .reverse else null),
-                            .vertical = if (data.edges.bottom) .forward else (if (data.edges.top) .reverse else null),
-                        }
-                    }
-                });
+                window.prepare_pointer_operation(seat, .{ .resize = .{
+                    .horizontal = if (data.edges.right) .forward else (if (data.edges.left) .reverse else null),
+                    .vertical = if (data.edges.bottom) .forward else (if (data.edges.top) .reverse else null),
+                } });
             }
         },
         .show_window_menu_requested => |data| {
